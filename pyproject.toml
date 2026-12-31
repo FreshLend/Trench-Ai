@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trench-ai"
+version = "1.0.0"
+description = "Modular AI factory: training, distillation, upscaling, RLVR, and zero-copy .ltc runtime"
+readme = "README.PYPI.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "FreshGame" },
+]
+maintainers = [
+    { name = "FreshLend Studio" },
+]
+keywords = [
+    "ai", "llm", "moe", "deltanet", "distillation", "quantization",
+    "ltc", "grpo", "diloco", "pytorch", "omnimodal"
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+    "tokenizers>=0.15.0",
+]
+
+[project.optional-dependencies]
+full = [
+    "pyarrow>=14.0.0",
+    "pillow>=10.0.0",
+    "opencv-python>=4.8.0",
+    "numba>=0.58.0",
+]
+
+[project.scripts]
+trench = "trench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trench*"]
