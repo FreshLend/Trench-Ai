@@ -4,19 +4,19 @@ Modular open-source framework in Python and PyTorch for training from scratch, o
 
 ## Features
 
-- **Hybrid 3:1 Architecture (`LeviathanOmniMoE`)**: Combines strict causal `Gated DeltaNet-2` recurrence (Chunkwise WY parallel training, `O(1)` step memory, and `LeapQuant` per-window state quantization) with `Sliding Window GQA` layers (`RoPE theta=500000`, optional `Q8_0` KV-cache compression).
+- **Hybrid 3:1 Architecture (`LeviathanOmniMoE`)**: Combines strict causal `Gated DeltaNet-2` recurrence (`ShortConv1d`, `NoPE`, exact parallel Chunkwise WY training via triangular solve, `O(1)` step memory, and `LeapQuant` per-window state quantization) with `Sliding Window GQA` layers (`RoPE theta=500000`, optional `Q8_0` KV-cache compression) and `RMSNorm`.
 - **Memory and Latent Reasoning**:
   - `EngramMemory`: Deterministic 2-gram and 3-gram hash table with `O(1)` lookup and `auto`, `cpu`, `hybrid` (LFU cache in VRAM), and `gpu` placement modes.
   - `ElasticTitansMemory`: Real-time test-time neural memory with an EMA elastic anchor to retain dialogue facts without overwriting core weights.
-  - `Mixture-of-Recursions (MoR)`: Learnable halting gate controller for multi-step vector-space reasoning on complex tokens.
+  - `Mixture-of-Recursions (MoR)`: Learnable halting gate controller for multi-step vector-space reasoning on complex tokens with progressive depth warmup.
   - `Matryoshka Block Stacking`: Training with mid-depth auxiliary supervision to run lightweight half-depth models (`--submodel half`) without separate training.
   - `BitLinear`: Optional 1.58-bit ternary layers (`--ternary`).
-- **8-bit Gram MuonAdamW Optimizer**: Newton-Schulz orthogonalization via the smaller Gram matrix with an iteration-2 restart and `INT8` blockwise momentum storage.
+- **8-bit Gram MuonAdamW Optimizer**: 3-step Newton-Schulz orthogonalization via the smaller Gram matrix with an iteration-2 restart and `INT8` blockwise momentum storage.
 - **Modular Assembly and Generation Evolution**:
-  - Train foundation trunks (`train-base`) or perform offline distillation from precomputed teacher top-K logits (`distill-base`).
+  - Train foundation trunks (`train-base`) with in-memory dataset caching up to 64 MB, or perform offline distillation from precomputed teacher top-K logits (`distill-base`).
   - Scale trained weights from low-end hardware profiles to high-end ones (`upscale`: e.g., `potato` to `ultra`) via width expansion and zero-initialized residual depth stacking.
   - Train isolated skill, language, and omni-modal modules inside `data/<module_name>/` without overwriting the foundation trunk.
-  - Merge modules using `moe` (centroid routing), `ties` (`DARE-TIES`), or `hybrid` (`DARE-TIES` trunk + `MoE` slots), and promote assembled models into new base generations (`promote-base`).
+  - Merge modules using `moe` (centroid routing), `ties` (`DARE-TIES`), or `hybrid` (`DARE-TIES` trunk + `MoE` slots) with strict `base_id` compatibility checks (`--allow-incompatible`) and promotion into new base generations (`promote-base`).
 - **Agentic RLVR (`rl-grpo`)**: `Step-Aware DAPO / Dr. GRPO` with dynamic zero-variance group filtering, multi-language code execution sandbox (`Python`, `Rust`, `HTML/CSS/JS`), agentic tool execution (`<tool>`, `<python>` to `<|tool_result|>`), and anti-hallucination calibration.
 - **Distributed Swarm (`Decoupled DiLoCo + RDA`)**: Asynchronous training across heterogeneous devices with `INT4` delta compression, backup master failover (`--urls`), thread and load throttling (`--threads`, `--max-load`), and distributed inference routing.
 - **Native `.ltc` Container**: Supports `BF16`, `FP16`, `Q8_0`, `INT4`, `T1_58` (5 trits packed per byte), `UD-Q8`, and `UD-Q4` with zero-copy `mmap` loading and a built-in OpenAI-compatible API server (`/v1/chat/completions`).
@@ -51,6 +51,16 @@ Run without arguments to open the console control menu:
 
 ```bash
 trench
+```
+
+### Automated Dataset Download and Training
+
+The repository includes a curated dataset manifest (`datasets.json`) and helper scripts for quick setup:
+
+```bash
+python scripts/download_data.py --dry-run
+python scripts/download_data.py --module base
+python scripts/train.py --profile auto
 ```
 
 ### Full CLI Pipeline
@@ -106,14 +116,14 @@ trench
 
 ## Hardware Profiles
 
-| Profile | Dimension (`dim`) | Layers | MoR Loops | MoE Experts | Context | Target Hardware |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `potato` | 256 | 4 | 2 | 4 (top-1) | 256 | Low-end CPUs, fast pipeline smoke tests |
-| `very_low` | 384 | 6 | 2 | 6 (top-2) | 512 | Multi-core CPUs without dedicated GPU |
-| `low` | 512 | 8 | 3 | 8 (top-2) | 1024 | Entry-level GPUs (4-6 GB VRAM) |
-| `medium` | 768 | 12 | 3 | 16 (top-2) | 2048 | Mid-range GPUs (8-12 GB VRAM) |
-| `high` | 1280 | 16 | 4 | 24 (top-4) | 4096 | High-performance GPUs (16-24 GB VRAM) |
-| `ultra` | 2048 | 24 | 4 | 32 (top-4) | 8192 | Server accelerators (40+ GB VRAM) |
+| Profile | Parameters | Dimension (`dim`) | Layers | MoR Loops | MoE Experts | Context | Target Hardware |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `potato` | ~25M | 256 | 4 | 2 | 4 (top-1) | 256 | Low-end CPUs, fast pipeline smoke tests |
+| `very_low` | ~110M | 448 | 8 | 2 | 8 (top-2) | 384 | Multi-core CPUs without dedicated GPU |
+| `low` | ~230M | 576 | 10 | 3 | 8 (top-2) | 768 | Entry-level GPUs (4-6 GB VRAM) |
+| `medium` | ~430M | 768 | 12 | 3 | 12 (top-2) | 1536 | Mid-range GPUs (8-12 GB VRAM) |
+| `high` | ~750M | 1024 | 16 | 3 | 16 (top-2) | 2048 | High-performance GPUs (16-24 GB VRAM) |
+| `ultra` | ~1.05B | 1280 | 20 | 4 | 16 (top-4) | 4096 | Server accelerators (40+ GB VRAM) |
 
 ## `.ltc` Quantization Formats
 
@@ -156,6 +166,9 @@ runtime.close()
 - `trench/core/arena.py` - Independent evaluator and multi-language code execution sandbox.
 - `trench/core/swarm.py` - Distributed `Decoupled DiLoCo + RDA` training and inference router.
 - `trench/core/ltc_format.py` - `.ltc` quantizer, zero-copy `mmap` runtime, and OpenAI API server.
+- `datasets.json` - Curated dataset manifest for foundation trunk and skill modules.
+- `scripts/download_data.py` - Dataset downloader and normalizer with local archive caching.
+- `scripts/train.py` - Continuous training runner for base trunks and isolated modules.
 
 ## License
 

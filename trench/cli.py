@@ -129,6 +129,7 @@ def interactive_menu() -> argparse.Namespace:
         force_vocab=False,
         benchmark=None,
         calibrate_steps=0,
+        allow_incompatible=False,
     )
 
     if mode in ("train-codec", "train-base", "distill-base", "train-module", "finetune-assembled", "rl-grpo"):
@@ -146,6 +147,8 @@ def interactive_menu() -> argparse.Namespace:
     elif mode == "assemble":
         ns.modules = input("Modules comma-separated or 'all' (Enter=all): ").strip() or "all"
         ns.merge_mode = input("Merge mode [hybrid/moe/ties] (Enter=hybrid): ").strip() or "hybrid"
+        allow_q = input("Allow base_id mismatch? [y/N] (Enter=N): ").strip().lower()
+        ns.allow_incompatible = allow_q.startswith("y")
     elif mode == "promote-base":
         ns.name = input("New base generation tag (Enter=v2): ").strip() or "v2"
     elif mode == "export":
@@ -210,6 +213,7 @@ def parse_cli() -> argparse.Namespace:
     p.add_argument("--force-vocab", action="store_true")
     p.add_argument("--benchmark", type=str, default=None)
     p.add_argument("--calibrate-steps", type=int, default=0)
+    p.add_argument("--allow-incompatible", action="store_true")
     return p.parse_args()
 
 def main():
@@ -303,6 +307,7 @@ def main():
             ties_modules_arg=args.ties_modules,
             base_model_path=b_path,
             calibrate_steps=args.calibrate_steps,
+            allow_incompatible=args.allow_incompatible,
             device=device,
         )
 

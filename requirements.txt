@@ -1,3 +1,9 @@
 torch
 numpy
 tokenizers
+zstandard
+pyarrow
+numba
+soundfile
+pillow
+opencv-python

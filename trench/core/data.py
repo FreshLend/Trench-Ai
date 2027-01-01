@@ -1,11 +1,13 @@
-import os
 import gzip
 import json
 import random
 import hashlib
+from array import array as _array
 from pathlib import Path
 import numpy as np
 import torch
+
+RAM_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
 
 def is_holdout_sample(key: str, holdout_ratio: float = 0.05) -> bool:
     digest = hashlib.blake2b(key.encode("utf-8", errors="ignore"), digest_size=8).digest()
@@ -88,6 +90,33 @@ class DynamicModuleDataset:
         self.data_path = Path(data_path)
         self.tokenizer = tokenizer
         self.holdout_ratio = holdout_ratio
+        self._ram_cache = None
+
+        files = self.discover_files()
+        if files:
+            total_size = self._total_size(files)
+            if total_size <= RAM_CACHE_LIMIT_BYTES:
+                self._ram_cache = self._pretokenize_files(files)
+                if self._ram_cache:
+                    total_tokens = sum(len(entry["ids"]) for entry in self._ram_cache)
+                    print(
+                        f"[Data] {module_name}: RAM-cached {len(self._ram_cache)} samples "
+                        f"({total_tokens} tokens, {total_size / (1024 * 1024):.1f} MB raw)"
+                    )
+            else:
+                print(
+                    f"[Data] {module_name}: streaming "
+                    f"({total_size / (1024 * 1024):.1f} MB exceeds 64 MB RAM cache limit)"
+                )
+
+    def _total_size(self, files: list) -> int:
+        total = 0
+        for f in files:
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+        return total
 
     def discover_files(self) -> list:
         if not self.data_path.exists():
@@ -120,7 +149,91 @@ class DynamicModuleDataset:
         u_ids = self.tokenizer.encode(f"<|user|>{caption}<|endoftext|><|assistant|>")
         return u_ids + media_ids + [self.tokenizer.eos_id]
 
+    def _pretokenize_files(self, files: list) -> list:
+        cache = []
+        for fp in files:
+            name_low = fp.name.lower()
+            suf = fp.suffix.lower()
+
+            if suf in (".wav", ".png", ".jpg", ".jpeg", ".mp4"):
+                is_h = is_holdout_sample(str(fp), self.holdout_ratio)
+                ids = self._encode_media_file(fp)
+                if len(ids) >= 4:
+                    cache.append({
+                        "ids": _array("I", ids),
+                        "is_holdout": is_h,
+                        "text": None,
+                        "path": str(fp),
+                        "type": "media",
+                    })
+                continue
+
+            if suf == ".parquet":
+                try:
+                    import pyarrow.parquet as pq
+                    pf = pq.ParquetFile(fp)
+                    for batch in pf.iter_batches(batch_size=512):
+                        for idx, row in enumerate(batch.to_pylist()):
+                            txt = format_record_to_text(row)
+                            if not txt:
+                                continue
+                            key = f"{fp}:{idx}:{txt[:128]}"
+                            is_h = is_holdout_sample(key, self.holdout_ratio)
+                            ids = self.tokenizer.encode(txt, add_eos=True)
+                            if len(ids) >= 4:
+                                cache.append({
+                                    "ids": _array("I", ids),
+                                    "is_holdout": is_h,
+                                    "text": txt,
+                                    "path": None,
+                                    "type": "text",
+                                })
+                except Exception as e:
+                    print(f"[Data] Warning: skipping parquet {fp} ({e})")
+                continue
+
+            opener = gzip.open if (name_low.endswith(".jsonl.gz") or suf == ".gz") else open
+            try:
+                with opener(fp, "rt", encoding="utf-8", errors="ignore") as f:
+                    for line_idx, line in enumerate(f):
+                        s = line.strip()
+                        if not s:
+                            continue
+                        if name_low.endswith(".jsonl") or name_low.endswith(".jsonl.gz") or s.startswith("{"):
+                            try:
+                                txt = format_record_to_text(json.loads(s))
+                            except Exception:
+                                txt = s
+                        else:
+                            txt = s
+                        if not txt:
+                            continue
+                        key = f"{fp}:{line_idx}:{txt[:128]}"
+                        is_h = is_holdout_sample(key, self.holdout_ratio)
+                        ids = self.tokenizer.encode(txt, add_eos=True)
+                        if len(ids) >= 4:
+                            cache.append({
+                                "ids": _array("I", ids),
+                                "is_holdout": is_h,
+                                "text": txt,
+                                "path": None,
+                                "type": "text",
+                            })
+            except Exception as e:
+                print(f"[Data] Warning: error reading {fp} ({e})")
+        return cache
+
     def iter_samples(self, split: str = "train", shuffle: bool = True):
+        want_holdout = (split == "holdout")
+
+        if self._ram_cache is not None:
+            pool = [entry for entry in self._ram_cache if entry["is_holdout"] == want_holdout]
+            if shuffle:
+                random.shuffle(pool)
+            for entry in pool:
+                yield entry["ids"]
+            return
+
         files = self.discover_files()
         if not files:
             return
@@ -128,7 +241,6 @@ class DynamicModuleDataset:
             files = list(files)
             random.shuffle(files)
 
-        want_holdout = (split == "holdout")
         for fp in files:
             name_low = fp.name.lower()
             suf = fp.suffix.lower()
@@ -199,6 +311,19 @@ class DynamicModuleDataset:
                 print(f"[Data] Warning: error reading {fp} ({e})")
 
     def collect_holdout_texts(self, max_items: int = 64) -> list:
+        if self._ram_cache is not None:
+            out = []
+            for entry in self._ram_cache:
+                if len(out) >= max_items:
+                    break
+                if not entry["is_holdout"]:
+                    continue
+                if entry["type"] == "media":
+                    out.append({"type": "media", "path": entry["path"], "module": self.module_name})
+                else:
+                    out.append({"type": "text", "text": entry["text"], "module": self.module_name})
+            return out
+
         files = self.discover_files()
         out = []
         for fp in files:

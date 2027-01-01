@@ -1,0 +1,62 @@
+{
+  "base": [
+    {
+      "name": "ru_turbo_saiga",
+      "url": "https://huggingface.co/datasets/IlyaGusev/ru_turbo_saiga/resolve/main/ru_turbo_saiga.jsonl.zst",
+      "mirror_url": "https://hf-mirror.com/datasets/IlyaGusev/ru_turbo_saiga/resolve/main/ru_turbo_saiga.jsonl.zst",
+      "format": "jsonl.zst",
+      "max_records": 10000,
+      "max_mb": 16,
+      "enabled": true
+    },
+    {
+      "name": "ru_turbo_alpaca",
+      "url": "https://huggingface.co/datasets/IlyaGusev/ru_turbo_alpaca/resolve/main/ru_turbo_alpaca.jsonl.zst",
+      "mirror_url": "https://hf-mirror.com/datasets/IlyaGusev/ru_turbo_alpaca/resolve/main/ru_turbo_alpaca.jsonl.zst",
+      "format": "jsonl.zst",
+      "max_records": 10000,
+      "max_mb": 14,
+      "enabled": true
+    },
+    {
+      "name": "en_smoltalk",
+      "url": "https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk/resolve/main/data/train-00000-of-00004.parquet",
+      "mirror_url": "https://hf-mirror.com/datasets/HuggingFaceTB/smol-smoltalk/resolve/main/data/train-00000-of-00004.parquet",
+      "format": "parquet",
+      "max_records": 10000,
+      "max_mb": 14,
+      "enabled": true
+    },
+    {
+      "name": "wikipedia",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.simple/train-00000-of-00001.parquet",
+      "mirror_url": "https://hf-mirror.com/datasets/wikimedia/wikipedia/resolve/main/20231101.simple/train-00000-of-00001.parquet",
+      "format": "parquet",
+      "max_records": 5000,
+      "max_mb": 12,
+      "enabled": true
+    }
+  ],
+  "math": [
+    {
+      "name": "gsm8k_main",
+      "url": "https://huggingface.co/datasets/openai/gsm8k/resolve/main/main/train-00000-of-00001.parquet",
+      "mirror_url": "https://hf-mirror.com/datasets/openai/gsm8k/resolve/main/main/train-00000-of-00001.parquet",
+      "format": "parquet",
+      "max_records": 5000,
+      "max_mb": 8,
+      "enabled": true
+    }
+  ],
+  "code": [
+    {
+      "name": "mbpp_sanitized",
+      "url": "https://huggingface.co/datasets/google-research-datasets/mbpp/resolve/main/sanitized/train-00000-of-00001.parquet",
+      "mirror_url": "https://hf-mirror.com/datasets/google-research-datasets/mbpp/resolve/main/sanitized/train-00000-of-00001.parquet",
+      "format": "parquet",
+      "max_records": 2000,
+      "max_mb": 6,
+      "enabled": true
+    }
+  ]
+}

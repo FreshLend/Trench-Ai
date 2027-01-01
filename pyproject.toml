@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trench-ai"
-version = "1.0.0"
+version = "1.1.0"
 description = "Modular AI factory: training, distillation, upscaling, RLVR, and zero-copy .ltc runtime"
 readme = "README.PYPI.md"
 requires-python = ">=3.10"

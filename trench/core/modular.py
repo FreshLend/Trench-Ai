@@ -1,11 +1,9 @@
-import copy
-import json
+import time
 import math
 import uuid
 import random
 from pathlib import Path
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from trench.core.config import Config
 from trench.core.model import LeviathanOmniMoE, MuonAdamW
@@ -15,14 +13,14 @@ def generate_base_id() -> str:
     return uuid.uuid4().hex[:16]
 
 @torch.no_grad()
-def evaluate_val_loss(model: LeviathanOmniMoE, val_loader: BatchLoader, device: str, batches: int = 4) -> float:
+def evaluate_val_loss(model: LeviathanOmniMoE, val_loader: BatchLoader, device: str, batches: int = 4, loop_limit: int = None) -> float:
     model.eval()
     total = 0.0
     count = 0
     for _ in range(batches):
         try:
             vx, vy = val_loader.next_batch(device)
-            _, loss = model(vx, targets=vy)
+            _, loss = model(vx, targets=vy, loop_limit=loop_limit)
             if loss is not None and not math.isnan(loss.item()):
                 total += loss.item()
                 count += 1
@@ -30,6 +28,13 @@ def evaluate_val_loss(model: LeviathanOmniMoE, val_loader: BatchLoader, device: 
             break
     model.train()
     return (total / count) if count > 0 else float("inf")
+
+def _format_loss_line(model: LeviathanOmniMoE, loss: torch.Tensor) -> str:
+    parts = getattr(model, "last_loss_parts", None) or {}
+    ce = parts.get("ce", float("nan"))
+    mid = parts.get("mid", 0.0)
+    mtp = parts.get("mtp", 0.0)
+    return f"Total: {loss.item():.4f} | CE: {ce:.4f} | Mid: {mid:.4f} | MTP: {mtp:.4f}"
 
 def train_loop_with_rollback(
     model: LeviathanOmniMoE,
@@ -42,33 +47,70 @@ def train_loop_with_rollback(
     on_save=None,
     tag: str = "Train",
 ):
+    use_progressive = (tag == "Base")
+    switch_point = int(steps * 0.6)
+    loop_switched = False
+
+    init_loop_limit = 1 if (use_progressive and steps > 1) else None
+    best_val = evaluate_val_loss(model, val_loader, device, batches=6, loop_limit=init_loop_limit)
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    best_val = evaluate_val_loss(model, val_loader, device, batches=2)
     base_lrs = [g["lr"] for g in optimizer.param_groups]
     lr_reduced = False
     recent_batches = []
     cur_step = 0
+    cur_loop_limit = init_loop_limit
+    step_times = []
 
     try:
         for step in range(1, steps + 1):
             cur_step = step
+            t_step0 = time.perf_counter()
+
+            if use_progressive:
+                if step < switch_point:
+                    cur_loop_limit = 1
+                else:
+                    cur_loop_limit = None
+                    if not loop_switched:
+                        loop_switched = True
+                        best_val = evaluate_val_loss(model, val_loader, device, batches=6, loop_limit=None)
+                        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                        step_times.clear()
+                        print(
+                            f"[{tag}] Progressive recursion: switched to full depth at step {step} "
+                            f"(best_val reset to {best_val:.4f})",
+                            flush=True,
+                        )
+
             bx, by = train_loader.next_batch(device)
             recent_batches.append((bx.detach().cpu(), by.detach().cpu()))
             if len(recent_batches) > 8:
                 recent_batches.pop(0)
 
             optimizer.zero_grad()
-            _, loss = model(bx, targets=by)
+            _, loss = model(bx, targets=by, loop_limit=cur_loop_limit)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
+            dt = max(1e-4, time.perf_counter() - t_step0)
+            step_times.append(dt)
+            if len(step_times) > 10:
+                step_times.pop(0)
+
             if step % 2 == 0 or step == 1:
-                print(f"[{tag}] Step {step:4d}/{steps} | Loss: {loss.item():.4f} | BestVal: {best_val:.4f}", flush=True)
+                avg_dt = sum(step_times) / len(step_times)
+                tok_per_step = bx.numel()
+                tok_sec = tok_per_step / avg_dt
+                print(
+                    f"[{tag}] Step {step:4d}/{steps} | {_format_loss_line(model, loss)} | "
+                    f"BestVal: {best_val:.4f} | {avg_dt:.2f}s/step ({tok_sec:.0f} tok/s)",
+                    flush=True,
+                )
 
             if step % eval_interval == 0:
-                cur_val = evaluate_val_loss(model, val_loader, device, batches=2)
-                if cur_val <= best_val + 0.05:
+                cur_val = evaluate_val_loss(model, val_loader, device, batches=6, loop_limit=cur_loop_limit)
+                if cur_val <= best_val + 1.0 or step <= 150:
                     if cur_val < best_val:
                         best_val = cur_val
                         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -79,7 +121,7 @@ def train_loop_with_rollback(
                     if on_save is not None:
                         on_save(step, best_val)
                 else:
-                    print(f"[{tag}] Adaptive Rollback triggered at step {step} (Val {cur_val:.4f} > {best_val:.4f} + 0.05)", flush=True)
+                    print(f"[{tag}] Adaptive Rollback triggered at step {step} (Val {cur_val:.4f} > {best_val:.4f} + 1.0)", flush=True)
                     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
                     for g, blr in zip(optimizer.param_groups, base_lrs):
                         g["lr"] = blr * 0.5
@@ -89,7 +131,11 @@ def train_loop_with_rollback(
                         half_b = max(1, rx_d.size(0) // 2)
                         for s_idx in range(0, rx_d.size(0), half_b):
                             optimizer.zero_grad()
-                            _, r_loss = model(rx_d[s_idx : s_idx + half_b], targets=ry_d[s_idx : s_idx + half_b])
+                            _, r_loss = model(
+                                rx_d[s_idx : s_idx + half_b],
+                                targets=ry_d[s_idx : s_idx + half_b],
+                                loop_limit=cur_loop_limit,
+                            )
                             r_loss.backward()
                             torch.nn.utils.clip_grad_norm_(model.parameters(), 0.25)
                             optimizer.step()
@@ -208,7 +254,7 @@ def upscale_model_weights(src_model_path: Path, target_profile: str, device: str
 
     src_state = ckpt["model"]
     dst_model = LeviathanOmniMoE(dst_cfg)
-    dst_state = dst_model.state_dict()
+    dst_ref = dst_model.state_dict()
 
     def copy_resized(src_t: torch.Tensor, dst_t: torch.Tensor, zero_tail_dim0: bool = False) -> torch.Tensor:
         out = dst_t.clone()
@@ -221,7 +267,8 @@ def upscale_model_weights(src_model_path: Path, target_profile: str, device: str
         return out
 
     layer_ratio = max(1, dst_cfg.n_layers // max(1, src_cfg.n_layers))
-    for k, dst_v in dst_state.items():
+    new_state = {}
+    for k, dst_v in dst_ref.items():
         if k.startswith("blocks."):
             parts = k.split(".")
             dst_idx = int(parts[1])
@@ -230,15 +277,20 @@ def upscale_model_weights(src_model_path: Path, target_profile: str, device: str
             src_k = ".".join(["blocks", str(src_idx)] + parts[2:])
             if src_k in src_state:
                 zero_init = is_inserted and ("out_proj.weight" in k or ".w2.weight" in k)
-                dst_state[k] = copy_resized(src_state[src_k], dst_v, zero_tail_dim0=zero_init)
+                new_state[k] = copy_resized(src_state[src_k], dst_v, zero_tail_dim0=zero_init)
+            else:
+                new_state[k] = dst_v.clone()
         elif k in src_state:
-            dst_state[k] = copy_resized(src_state[k], dst_v, zero_tail_dim0=False)
+            new_state[k] = copy_resized(src_state[k], dst_v, zero_tail_dim0=False)
+        else:
+            new_state[k] = dst_v.clone()
 
+    dst_model.load_state_dict(new_state)
     new_base_id = generate_base_id()
     out_path = dst_cfg.artifacts_dir / f"leviathan_base_{dst_cfg.profile}_upscaled.pt"
     torch.save(
         {
-            "model": dst_state,
+            "model": {k: v.detach().cpu() for k, v in dst_model.state_dict().items()},
             "config": dst_cfg.to_dict(),
             "base_id": new_base_id,
             "step": ckpt.get("step", 0),
@@ -359,6 +411,7 @@ def assemble_modules(
     ties_modules_arg: str = None,
     base_model_path: Path = None,
     calibrate_steps: int = 0,
+    allow_incompatible: bool = False,
     device: str = "cpu",
 ) -> Path:
     cfg.ensure_dirs()
@@ -376,15 +429,28 @@ def assemble_modules(
         mod_files = [cfg.artifacts_dir / f"module_{cfg.profile}_{n}.pt" for n in names]
 
     loaded_mods = []
+    mismatched = []
     for mf in mod_files:
         if not mf.exists():
             print(f"[Assemble] Warning: module file {mf} not found, skipping.")
             continue
         m_blob = torch.load(mf, map_location="cpu", weights_only=True)
         m_parent = m_blob.get("parent_base_id", "unknown")
+        m_name = m_blob.get("module_name", mf.stem)
         if base_id != "unknown" and m_parent != "unknown" and m_parent != base_id:
-            print(f"[Assemble] Warning: module '{m_blob.get('module_name')}' parent_base_id ({m_parent}) differs from base ({base_id}).")
+            mismatched.append((m_name, m_parent, base_id))
         loaded_mods.append(m_blob)
+
+    if mismatched and not allow_incompatible:
+        lines = [f"  - module '{n}': parent_base_id={p}, base={b}" for n, p, b in mismatched]
+        raise RuntimeError(
+            "Refusing to assemble modules trained on a different base generation. "
+            "Pass allow_incompatible=True (CLI: --allow-incompatible) to override.\n"
+            + "\n".join(lines)
+        )
+    elif mismatched:
+        for n, p, b in mismatched:
+            print(f"[Assemble] Warning (allow_incompatible): module '{n}' parent_base_id ({p}) differs from base ({b}).")
 
     if not loaded_mods:
         raise RuntimeError("No valid module checkpoints found to assemble.")
@@ -527,7 +593,7 @@ def finetune_assembled_model(cfg: Config, tokenizer, model_path: Path, target_mo
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         if step % 10 == 0 or step == 1:
-            print(f"[Finetune-Assembled] Step {step:4d}/{steps} | Loss: {loss.item():.4f}", flush=True)
+            print(f"[Finetune-Assembled] Step {step:4d}/{steps} | {_format_loss_line(model, loss)}", flush=True)
 
     ckpt["model"] = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     torch.save(ckpt, model_path)

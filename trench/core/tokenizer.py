@@ -1,4 +1,3 @@
-import os
 import wave
 import math
 from pathlib import Path

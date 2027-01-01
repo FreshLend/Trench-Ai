@@ -43,15 +43,14 @@ def leapquant_state(state: torch.Tensor) -> torch.Tensor:
     q_state = torch.round(state / scale).clamp(-127.0, 127.0)
     return q_state * scale
 
-class DynamicTanh(nn.Module):
-    def __init__(self, dim: int, init_alpha: float = 2.0):
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
-        self.alpha = nn.Parameter(torch.ones(1) * init_alpha)
-        self.weight = nn.Parameter(torch.ones(dim) * 1.5)
-        self.bias = nn.Parameter(torch.zeros(dim))
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.weight * torch.tanh(self.alpha * x) + self.bias
+        return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
 class BitLinear(nn.Module):
     def __init__(self, in_features: int, out_features: int, bias: bool = False):
@@ -76,10 +75,10 @@ def make_linear(in_f: int, out_f: int, bias: bool = False, ternary: bool = False
         return BitLinear(in_f, out_f, bias=bias)
     return nn.Linear(in_f, out_f, bias=bias)
 
-def zeropower_gram_ns5(G: torch.Tensor, steps: int = 4) -> torch.Tensor:
+def zeropower_gram_ns(A: torch.Tensor, steps: int = 3) -> torch.Tensor:
     a, b, c = (3.4445, -4.7750, 2.0315)
-    orig_dtype = G.dtype
-    X = G.bfloat16() if (G.is_cuda and G.dtype in (torch.float16, torch.bfloat16)) else G.float()
+    orig_dtype = A.dtype
+    X = A.float() if A.dtype not in (torch.float32,) else A
     transposed = False
     if X.size(0) > X.size(1):
         X = X.T
@@ -88,8 +87,8 @@ def zeropower_gram_ns5(G: torch.Tensor, steps: int = 4) -> torch.Tensor:
     for it in range(steps):
         if it == 2:
             X = X / (X.norm() + 1e-7)
-        A = X @ X.T
-        B = b * A + c * (A @ A)
+        G = X @ X.T
+        B = b * G + c * (G @ G)
         X = a * X + B @ X
     if transposed:
         X = X.T
@@ -111,7 +110,8 @@ class MuonAdamW(torch.optim.Optimizer):
                     continue
                 g = p.grad
                 state = self.state[p]
-                if p.ndim == 2 and min(p.shape) >= 64 and max(p.shape) <= 16384:
+                use_muon = p.ndim == 2 and min(p.shape) >= 128 and max(p.shape) <= 8192
+                if use_muon:
                     if "buf_q" not in state:
                         state["buf_q"] = torch.zeros(p.shape, dtype=torch.int8, device=p.device)
                         state["buf_scale"] = torch.ones((p.size(0), 1), dtype=torch.float16, device=p.device)
@@ -121,7 +121,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     state["buf_q"].copy_(torch.round(buf / new_scale).clamp(-127, 127).to(torch.int8))
                     state["buf_scale"].copy_(new_scale.to(torch.float16))
                     nesterov_g = g.add(buf, alpha=mom)
-                    g_orth = zeropower_gram_ns5(nesterov_g, steps=4)
+                    g_orth = zeropower_gram_ns(nesterov_g, steps=3)
                     p.mul_(1.0 - lr * wd)
                     scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
                     p.add_(g_orth, alpha=-lr * 1.5 * scale)
@@ -157,6 +157,11 @@ class EngramMemory(nn.Module):
 
         self.table = nn.Embedding(buckets, engram_dim)
         nn.init.normal_(self.table.weight, 0.0, 0.01)
+        if torch.cuda.is_available():
+            try:
+                self.table.weight.data = self.table.weight.data.pin_memory()
+            except Exception:
+                pass
         self.register_buffer("lfu_counts", torch.zeros(buckets, dtype=torch.int32), persistent=False)
         self.hot_cache = nn.Embedding(self.hot_size, engram_dim)
         nn.init.zeros_(self.hot_cache.weight)
@@ -295,7 +300,7 @@ class GatedDeltaNet2(nn.Module):
         y = self.short_conv(xt)[:, :, :T]
         return F.silu(y.transpose(1, 2))
 
-    def _chunkwise_wy_parallel(self, q, k, v, b_gate, w_gate, decay, chunk_size: int = 64):
+    def _chunkwise_wy_parallel(self, q, k, v, b_gate, w_gate, decay, chunk_size: int = 64, init_state: torch.Tensor = None):
         B, H, T, D = q.shape
         pad_len = (chunk_size - (T % chunk_size)) % chunk_size
         if pad_len > 0:
@@ -313,48 +318,72 @@ class GatedDeltaNet2(nn.Module):
         bc = b_gate.view(B, H, num_chunks, chunk_size)
         wc = w_gate.view(B, H, num_chunks, chunk_size)
 
-        idx = torch.arange(chunk_size, device=q.device)
-        diff = idx.unsqueeze(1) - idx.unsqueeze(0)
-        causal_mask = (diff >= 0).float()
-        decay_pow = decay.view(1, H, 1, 1) ** diff.clamp(min=0).float().view(1, 1, chunk_size, chunk_size)
-        decay_mask = decay_pow * causal_mask.view(1, 1, chunk_size, chunk_size)
+        device = q.device
+        idx = torch.arange(chunk_size, device=device, dtype=torch.float32)
+        diff = idx[:, None] - idx[None, :]
+        decay_h = decay.view(1, H, 1, 1)
 
-        k_weighted = kc * wc.unsqueeze(-1)
-        attn_intra = torch.einsum("bhcid,bhcjd->bhcij", qc, k_weighted) * decay_mask.unsqueeze(2)
-        intra_out = torch.einsum("bhcij,bhcjd->bhcid", attn_intra, vc)
+        T_exp = (diff - 1).clamp(min=0).view(1, 1, chunk_size, chunk_size)
+        T_mask = (diff > 0).float().view(1, 1, chunk_size, chunk_size)
+        T_decay = (decay_h ** T_exp) * T_mask
 
-        state = torch.zeros((B, H, D, D), dtype=q.dtype, device=q.device)
-        chunk_outs = []
-        decay_chunk = (decay ** chunk_size).view(1, H, 1, 1)
-        decay_pos = (decay.view(1, H, 1) ** (idx + 1).float().view(1, 1, chunk_size)).unsqueeze(-1)
-        decay_rem = (decay.view(1, H, 1) ** (chunk_size - 1 - idx).float().view(1, 1, chunk_size)).unsqueeze(-1)
+        O_exp = diff.clamp(min=0).view(1, 1, chunk_size, chunk_size)
+        O_mask = (diff >= 0).float().view(1, 1, chunk_size, chunk_size)
+        O_decay = (decay_h ** O_exp) * O_mask
+
+        d_pow_t = (decay.view(1, H, 1) ** idx.view(1, 1, chunk_size))
+        d_pow_t1 = (decay.view(1, H, 1) ** (idx + 1).view(1, 1, chunk_size))
+        d_pow_C_minus_r = (decay.view(1, H, 1) ** (chunk_size - 1 - idx).view(1, 1, chunk_size))
+        d_pow_C = (decay.view(1, H, 1) ** chunk_size).view(1, H, 1, 1)
+
+        if init_state is not None:
+            state = init_state.to(q.dtype)
+        else:
+            state = torch.zeros((B, H, D, D), dtype=q.dtype, device=device)
+        outs = []
+        eye = torch.eye(chunk_size, device=device, dtype=q.dtype).view(1, 1, chunk_size, chunk_size)
 
         for ci in range(num_chunks):
-            q_step = qc[:, :, ci] * decay_pos
-            inter_out = torch.einsum("bhid,bhdj->bhij", q_step, state)
-            chunk_outs.append(intra_out[:, :, ci] + inter_out)
+            q_ch = qc[:, :, ci]
+            k_ch = kc[:, :, ci]
+            v_ch = vc[:, :, ci]
+            b_ch = bc[:, :, ci]
+            w_ch = wc[:, :, ci]
 
-            k_step = kc[:, :, ci]
-            v_step = vc[:, :, ci]
-            b_step = bc[:, :, ci].unsqueeze(-1)
-            w_step = wc[:, :, ci].unsqueeze(-1)
+            KKT = torch.matmul(k_ch, k_ch.transpose(-1, -2))
+            QKT = torch.matmul(q_ch, k_ch.transpose(-1, -2))
 
-            pred_v = torch.einsum("bhid,bhdj->bhij", k_step, state)
-            delta_v = (v_step - b_step * pred_v) * w_step * decay_rem
-            state = state * decay_chunk + torch.einsum("bhid,bhij->bhdj", k_step, delta_v)
-            if not self.training:
-                state = leapquant_state(state)
+            T_mat = b_ch.unsqueeze(-1) * w_ch.unsqueeze(-2) * KKT * T_decay
+            O_mat = w_ch.unsqueeze(-2) * QKT * O_decay
 
-        out = torch.cat(chunk_outs, dim=2)
+            A = eye + T_mat
+            B_d = b_ch * d_pow_t
+
+            K_state = torch.matmul(k_ch, state)
+            RHS = v_ch - B_d.unsqueeze(-1) * K_state
+
+            U = torch.linalg.solve_triangular(A, RHS, upper=False)
+
+            Q_state = torch.matmul(q_ch, state)
+            Y = d_pow_t1.unsqueeze(-1) * Q_state + torch.matmul(O_mat, U)
+            outs.append(Y)
+
+            weight_vec = d_pow_C_minus_r * w_ch
+            weighted_U = weight_vec.unsqueeze(-1) * U
+            state = d_pow_C * state + torch.matmul(k_ch.transpose(-1, -2), weighted_U)
+
+        out = torch.cat(outs, dim=2)
         if pad_len > 0:
             out = out[:, :, :T, :]
-        return out
+        return out, state
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict = None, offset: int = 0):
         B, T, D = x.shape
         xc = self._apply_causal_conv(x, cache=cache)
         q, k, v = self.qkv(xc).view(B, T, 3, self.n_heads, self.head_dim).unbind(dim=2)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q = q.transpose(1, 2).contiguous()
+        k = k.transpose(1, 2).contiguous()
+        v = v.transpose(1, 2).contiguous()
         q = F.normalize(q, dim=-1)
         k = F.normalize(k, dim=-1)
         v = F.silu(v)
@@ -365,41 +394,41 @@ class GatedDeltaNet2(nn.Module):
 
         if cache is not None and T == 1 and "state" in cache:
             state = cache["state"]
+            q1 = q[:, :, 0]
+            k1 = k[:, :, 0]
+            v1 = v[:, :, 0]
+            b1 = b_gate[:, :, 0].unsqueeze(-1)
+            w1 = w_gate[:, :, 0].unsqueeze(-1)
+            d1 = decay.view(1, self.n_heads, 1, 1)
             if HAS_NUMBA and x.device.type == "cpu" and not self.training:
-                q_np = q[:, :, 0].contiguous().numpy().astype(np.float32)
-                k_np = k[:, :, 0].contiguous().numpy().astype(np.float32)
-                v_np = v[:, :, 0].contiguous().numpy().astype(np.float32)
+                q_np = q1.contiguous().numpy().astype(np.float32)
+                k_np = k1.contiguous().numpy().astype(np.float32)
+                v_np = v1.contiguous().numpy().astype(np.float32)
                 b_np = b_gate[:, :, 0].contiguous().numpy().astype(np.float32)
                 w_np = w_gate[:, :, 0].contiguous().numpy().astype(np.float32)
                 d_np = decay.detach().numpy().astype(np.float32)
                 s_np = state.numpy().astype(np.float32)
                 out_np = _numba_deltanet_step_cpu(q_np, k_np, v_np, b_np, w_np, d_np, s_np)
-                cache["state"] = torch.from_numpy(s_np)
+                state_new = torch.from_numpy(s_np)
+                cache["state"] = state_new
                 out = torch.from_numpy(out_np).unsqueeze(2)
             else:
-                q1, k1, v1 = q[:, :, 0], k[:, :, 0], v[:, :, 0]
-                b1 = b_gate[:, :, 0].unsqueeze(-1)
-                w1 = w_gate[:, :, 0].unsqueeze(-1)
-                d1 = decay.view(1, self.n_heads, 1, 1)
-                pred = torch.einsum("bhid,bhdj->bhij", k1.unsqueeze(2), state).squeeze(2)
+                pred = (k1.unsqueeze(-2) @ state).squeeze(-2)
                 err = v1 - b1 * pred
-                state = state * d1 + torch.einsum("bhi,bhj->bhij", k1, w1 * err)
-                state = leapquant_state(state)
-                cache["state"] = state
-                out = torch.einsum("bhid,bhdj->bhij", q1.unsqueeze(2), state)
+                state_new = state * d1 + k1.unsqueeze(-1) * (w1 * err).unsqueeze(-2)
+                if not self.training:
+                    state_new = leapquant_state(state_new)
+                cache["state"] = state_new
+                out = (q1.unsqueeze(-2) @ state_new).squeeze(-2).unsqueeze(2)
         else:
-            out = self._chunkwise_wy_parallel(q, k, v, b_gate, w_gate, decay, chunk_size=min(64, max(8, T)))
+            init_state = cache.get("state") if cache is not None else None
+            out, final_state = self._chunkwise_wy_parallel(
+                q, k, v, b_gate, w_gate, decay,
+                chunk_size=min(64, max(8, T)),
+                init_state=init_state,
+            )
             if cache is not None:
-                state = cache.get("state")
-                if state is None:
-                    state = torch.zeros((B, self.n_heads, self.head_dim, self.head_dim), dtype=q.dtype, device=q.device)
-                for ti in range(T):
-                    k1, v1 = k[:, :, ti], v[:, :, ti]
-                    b1 = b_gate[:, :, ti].unsqueeze(-1)
-                    w1 = w_gate[:, :, ti].unsqueeze(-1)
-                    pred = torch.einsum("bhid,bhdj->bhij", k1.unsqueeze(2), state).squeeze(2)
-                    state = state * decay.view(1, self.n_heads, 1, 1) + torch.einsum("bhi,bhj->bhij", k1, w1 * (v1 - b1 * pred))
-                cache["state"] = leapquant_state(state)
+                cache["state"] = final_state if self.training else leapquant_state(final_state)
 
         merged = out.transpose(1, 2).contiguous().view(B, T, D)
         return self.out_proj(merged * torch.sigmoid(self.out_gate(xc)))
@@ -460,10 +489,13 @@ class SlidingWindowGQA(nn.Module):
 
         if T > 1:
             total_k = k_exp.size(2)
-            idx_q = torch.arange(total_k - T, total_k, device=x.device).unsqueeze(1)
-            idx_k = torch.arange(total_k, device=x.device).unsqueeze(0)
-            mask = (idx_k <= idx_q) & ((idx_q - idx_k) < self.window)
-            out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask)
+            if self.window >= total_k and total_k == T:
+                out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True)
+            else:
+                idx_q = torch.arange(total_k - T, total_k, device=x.device).unsqueeze(1)
+                idx_k = torch.arange(total_k, device=x.device).unsqueeze(0)
+                mask = (idx_k <= idx_q) & ((idx_q - idx_k) < self.window)
+                out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask)
         else:
             out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=False)
 
@@ -487,18 +519,22 @@ class FineGrainedMoE(nn.Module):
         self.experts = nn.ModuleList([SwiGLU(cfg.dim, hidden, ternary=cfg.ternary) for _ in range(cfg.num_experts)])
         self.router = nn.Linear(cfg.dim, cfg.num_experts, bias=False)
         self.register_buffer("router_bias", torch.zeros(cfg.num_experts), persistent=True)
+        self.register_buffer("_step_counts", torch.zeros(cfg.num_experts), persistent=False)
+        self._router_steps = 0
         self.top_k = min(cfg.top_k, cfg.num_experts)
         self.active_expert_mask = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
         xf = x.view(-1, D)
+        N = xf.size(0)
         out = self.shared(xf)
         raw_logits = self.router(xf)
         biased_logits = raw_logits + self.router_bias.unsqueeze(0)
         if self.active_expert_mask is not None:
-            biased_logits = biased_logits.masked_fill(~self.active_expert_mask.to(biased_logits.device), -1e9)
-            raw_logits = raw_logits.masked_fill(~self.active_expert_mask.to(raw_logits.device), -1e9)
+            amask = self.active_expert_mask.to(biased_logits.device)
+            biased_logits = biased_logits.masked_fill(~amask, -1e9)
+            raw_logits = raw_logits.masked_fill(~amask, -1e9)
 
         _, topk_i = torch.topk(biased_logits, self.top_k, dim=-1)
         clean_probs = F.softmax(raw_logits, dim=-1)
@@ -507,27 +543,47 @@ class FineGrainedMoE(nn.Module):
 
         if self.training and self.active_expert_mask is None:
             with torch.no_grad():
-                counts = torch.bincount(topk_i.reshape(-1), minlength=len(self.experts)).float()
-                target = counts.mean()
-                self.router_bias.add_(torch.sign(target - counts) * 0.001)
-                self.router_bias.clamp_(-0.5, 0.5)
+                self._step_counts.add_(torch.bincount(topk_i.reshape(-1), minlength=len(self.experts)).float())
+                self._router_steps += 1
+                if self._router_steps >= 16:
+                    counts = self._step_counts / float(self._router_steps)
+                    target = counts.mean()
+                    self.router_bias.add_(torch.sign(target - counts) * 0.002)
+                    self.router_bias.clamp_(-0.5, 0.5)
+                    self._step_counts.zero_()
+                    self._router_steps = 0
+
+        flat_experts = topk_i.reshape(-1)
+        flat_weights = topk_p.reshape(-1)
+        flat_tokens = torch.arange(N, device=xf.device).repeat_interleave(self.top_k)
+
+        order = flat_experts.argsort()
+        se = flat_experts[order]
+        st = flat_tokens[order]
+        sw = flat_weights[order]
+        counts = torch.bincount(se, minlength=len(self.experts)).tolist()
 
         routed = torch.zeros_like(xf)
+        offset = 0
         for eid, exp in enumerate(self.experts):
-            mask = (topk_i == eid)
-            if mask.any():
-                w = (topk_p * mask.float()).sum(dim=-1, keepdim=True)
-                idx = mask.any(dim=-1)
-                routed[idx] += w[idx] * exp(xf[idx])
+            c = counts[eid]
+            if c == 0:
+                continue
+            tok = st[offset : offset + c]
+            w = sw[offset : offset + c].unsqueeze(-1)
+            expert_out = exp(xf[tok])
+            routed.index_add_(0, tok, expert_out * w)
+            offset += c
+
         return (out + routed).view(B, T, D)
 
 class LeviathanBlock(nn.Module):
     def __init__(self, cfg, layer_idx: int):
         super().__init__()
-        self.n1 = DynamicTanh(cfg.dim)
+        self.n1 = RMSNorm(cfg.dim)
         self.is_gqa = (layer_idx % 4 == 3)
         self.mixer = SlidingWindowGQA(cfg) if self.is_gqa else GatedDeltaNet2(cfg)
-        self.n2 = DynamicTanh(cfg.dim)
+        self.n2 = RMSNorm(cfg.dim)
         self.moe = FineGrainedMoE(cfg)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict = None, offset: int = 0) -> torch.Tensor:
@@ -538,14 +594,15 @@ class LeviathanOmniMoE(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self.last_loss_parts = {"ce": 0.0, "mid": 0.0, "mtp": 0.0, "total": 0.0}
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.engram = EngramMemory(cfg.engram_buckets, cfg.engram_dim, cfg.dim, mode=cfg.engram_device)
         self.titans = ElasticTitansMemory(cfg.dim, cfg.titans_dim)
         self.blocks = nn.ModuleList([LeviathanBlock(cfg, i) for i in range(cfg.n_layers)])
-        self.loop_norms = nn.ModuleList([DynamicTanh(cfg.dim) for _ in range(cfg.max_loop_count)])
+        self.loop_norms = nn.ModuleList([RMSNorm(cfg.dim) for _ in range(cfg.max_loop_count)])
         self.halting_gate = nn.Linear(cfg.dim, 1, bias=True)
         nn.init.constant_(self.halting_gate.bias, 1.0)
-        self.final_norm = DynamicTanh(cfg.dim)
+        self.final_norm = RMSNorm(cfg.dim)
         self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
         self.mtp = nn.ModuleList([nn.Linear(cfg.dim, cfg.vocab_size, bias=False) for _ in range(cfg.mtp_heads)])
@@ -572,7 +629,7 @@ class LeviathanOmniMoE(nn.Module):
         if isinstance(m, (nn.Linear, nn.Embedding)):
             nn.init.normal_(m.weight, 0.0, 0.02)
 
-    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor = None, kv_caches: list = None, offset: int = 0, half_depth: bool = False, return_hidden: bool = False):
+    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor = None, kv_caches: list = None, offset: int = 0, half_depth: bool = False, return_hidden: bool = False, loop_limit: int = None):
         B, T = input_ids.shape
         x = self.tok_emb(input_ids)
         eng_vec, familiarity = self.engram.lookup_with_confidence(input_ids)
@@ -583,7 +640,9 @@ class LeviathanOmniMoE(nn.Module):
         mid_idx = max(0, len(active_layers) // 2 - 1)
         mid_hidden = None
 
-        loops = 1 if kv_caches is not None else self.cfg.max_loop_count
+        max_loops = loop_limit if loop_limit is not None else self.cfg.max_loop_count
+        max_loops = max(1, min(max_loops, self.cfg.max_loop_count))
+        loops = 1 if kv_caches is not None else max_loops
         halted_prob = torch.zeros((B, T, 1), dtype=x.dtype, device=x.device)
         acc_x = torch.zeros_like(x)
 
@@ -610,14 +669,25 @@ class LeviathanOmniMoE(nn.Module):
 
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1), ignore_index=self.cfg.pad_token_id)
+            ce = F.cross_entropy(logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1), ignore_index=self.cfg.pad_token_id)
+            total = ce
+            parts = {"ce": float(ce.detach().item()), "mid": 0.0, "mtp": 0.0, "total": 0.0}
             if mid_hidden is not None and not half_depth:
                 mid_logits = self.lm_head(self.final_norm(mid_hidden))
-                loss = loss + 0.3 * F.cross_entropy(mid_logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1), ignore_index=self.cfg.pad_token_id)
+                mid_ce = F.cross_entropy(mid_logits.reshape(-1, self.cfg.vocab_size), targets.reshape(-1), ignore_index=self.cfg.pad_token_id)
+                total = total + 0.3 * mid_ce
+                parts["mid"] = float(mid_ce.detach().item())
+            mtp_sum = 0.0
             for s, head in enumerate(self.mtp, start=1):
                 if T > s:
                     ml = head(final_h[:, :-s, :])
-                    loss = loss + 0.2 * F.cross_entropy(ml.reshape(-1, self.cfg.vocab_size), targets[:, s:].reshape(-1), ignore_index=self.cfg.pad_token_id)
+                    mtp_ce = F.cross_entropy(ml.reshape(-1, self.cfg.vocab_size), targets[:, s:].reshape(-1), ignore_index=self.cfg.pad_token_id)
+                    total = total + 0.2 * mtp_ce
+                    mtp_sum += float(mtp_ce.detach().item())
+            parts["mtp"] = mtp_sum
+            parts["total"] = float(total.detach().item())
+            self.last_loss_parts = parts
+            loss = total
 
         if return_hidden:
             return logits, loss, final_h, familiarity
@@ -625,11 +695,13 @@ class LeviathanOmniMoE(nn.Module):
 
     def _sample_next_token(self, raw_logits: torch.Tensor, hist_ids: torch.Tensor, temperature: float, top_k: int) -> torch.Tensor:
         nl = raw_logits.clone()
-        for p in set(hist_ids[0, -48:].tolist()):
-            nl[0, p] = nl[0, p] / 1.35 if nl[0, p] > 0 else nl[0, p] * 1.35
         nl[0, self.cfg.pad_token_id] = -float("Inf")
         if temperature <= 1e-5:
             return torch.argmax(nl, dim=-1, keepdim=True)
+        for p in set(hist_ids[0, -48:].tolist()):
+            if p == self.cfg.pad_token_id:
+                continue
+            nl[0, p] = nl[0, p] / 1.35 if nl[0, p] > 0 else nl[0, p] * 1.35
         if top_k > 0:
             v, _ = torch.topk(nl, min(top_k, nl.size(-1)))
             nl[nl < v[:, [-1]]] = -float("Inf")
@@ -638,81 +710,95 @@ class LeviathanOmniMoE(nn.Module):
 
     @torch.no_grad()
     def generate(self, prompt_ids: torch.Tensor, max_new_tokens: int = 128, temperature: float = 0.65, top_k: int = 40, stop_sequences: list = None, half_depth: bool = False, update_titans: bool = True):
+        was_training = self.training
         self.eval()
-        ids = prompt_ids.clone()
-        n_layers = max(1, len(self.blocks) // 2) if half_depth else len(self.blocks)
-        caches = [{} for _ in range(n_layers)]
-        logits, _, hidden, _ = self(ids, kv_caches=caches, offset=0, half_depth=half_depth, return_hidden=True)
-        if update_titans and hidden.size(1) > 2:
-            self.titans.test_time_update(hidden, hidden)
+        try:
+            ids = prompt_ids.clone()
+            n_layers = max(1, len(self.blocks) // 2) if half_depth else len(self.blocks)
+            caches = [{} for _ in range(n_layers)]
+            logits, _, hidden, _ = self(ids, kv_caches=caches, offset=0, half_depth=half_depth, return_hidden=True)
+            if update_titans and hidden.size(1) > 2:
+                self.titans.test_time_update(hidden, hidden)
 
-        generated = []
-        cur_offset = ids.size(1)
-        last_h = hidden[:, -1:, :]
-        use_speculative = (len(self.mtp) > 0 and temperature <= 1e-5 and max_new_tokens >= 4)
+            generated = []
+            cur_offset = ids.size(1)
+            last_h = hidden[:, -1:, :]
+            use_speculative = (len(self.mtp) > 0 and temperature <= 1e-5 and max_new_tokens >= 4)
 
-        while len(generated) < max_new_tokens:
-            if use_speculative and len(generated) + 1 + len(self.mtp) <= max_new_tokens:
-                t0 = self._sample_next_token(logits[:, -1, :], ids, temperature=0.0, top_k=1)
-                if t0.item() == self.cfg.eos_token_id:
-                    ids = torch.cat([ids, t0], dim=1)
-                    generated.append(t0.item())
-                    break
-                draft_toks = [t0]
-                confident = True
-                for head in self.mtp:
-                    d_logits = head(last_h[:, -1, :])
-                    d_probs = F.softmax(d_logits, dim=-1)
-                    if d_probs.max().item() < 0.45:
-                        confident = False
+            while len(generated) < max_new_tokens:
+                if use_speculative and len(generated) + 1 + len(self.mtp) <= max_new_tokens:
+                    t0 = self._sample_next_token(logits[:, -1, :], ids, temperature=0.0, top_k=1)
+                    if t0.item() == self.cfg.eos_token_id:
+                        ids = torch.cat([ids, t0], dim=1)
+                        generated.append(t0.item())
                         break
-                    draft_toks.append(self._sample_next_token(d_logits, ids, temperature=0.0, top_k=1))
+                    draft_toks = [t0]
+                    confident = True
+                    for head in self.mtp:
+                        d_logits = head(last_h[:, -1, :])
+                        d_probs = F.softmax(d_logits, dim=-1)
+                        if d_probs.max().item() < 0.45:
+                            confident = False
+                            break
+                        draft_toks.append(self._sample_next_token(d_logits, ids, temperature=0.0, top_k=1))
 
-                if confident and len(draft_toks) > 1:
-                    draft_seq = torch.cat(draft_toks, dim=1)
-                    snap_caches = [{k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in c.items()} for c in caches]
-                    ver_logits, _, ver_h, _ = self(draft_seq, kv_caches=caches, offset=cur_offset, half_depth=half_depth, return_hidden=True)
+                    if confident and len(draft_toks) > 1:
+                        ids_before = ids.clone()
+                        gen_len_before = len(generated)
+                        draft_seq = torch.cat(draft_toks, dim=1)
+                        snap_caches = [{k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in c.items()} for c in caches]
+                        ver_logits, _, ver_h, _ = self(draft_seq, kv_caches=caches, offset=cur_offset, half_depth=half_depth, return_hidden=True)
 
-                    accepted = 0
-                    for di in range(draft_seq.size(1)):
-                        tok_val = draft_seq[0, di].item()
-                        ids = torch.cat([ids, draft_seq[:, di : di + 1]], dim=1)
-                        generated.append(tok_val)
-                        accepted += 1
-                        if tok_val == self.cfg.eos_token_id:
-                            self.train()
-                            return ids
-                        if stop_sequences and any(len(generated) >= len(seq) and generated[-len(seq) :] == seq for seq in stop_sequences):
-                            self.train()
-                            return ids
-                        if di + 1 < draft_seq.size(1):
-                            pred_next = self._sample_next_token(ver_logits[:, di, :], ids, temperature=0.0, top_k=1).item()
-                            if pred_next != draft_seq[0, di + 1].item():
+                        accepted = 0
+                        broke_on_eos = False
+                        for di in range(draft_seq.size(1)):
+                            tok_val = draft_seq[0, di].item()
+                            ids = torch.cat([ids, draft_seq[:, di : di + 1]], dim=1)
+                            generated.append(tok_val)
+                            accepted += 1
+                            if tok_val == self.cfg.eos_token_id:
+                                broke_on_eos = True
                                 break
+                            if stop_sequences and any(len(generated) >= len(seq) and generated[-len(seq):] == seq for seq in stop_sequences):
+                                broke_on_eos = True
+                                break
+                            if di + 1 < draft_seq.size(1):
+                                pred_next = self._sample_next_token(ver_logits[:, di, :], ids, temperature=0.0, top_k=1).item()
+                                if pred_next != draft_seq[0, di + 1].item():
+                                    break
 
-                    if accepted < draft_seq.size(1):
-                        caches = snap_caches
-                        accepted_slice = draft_seq[:, :accepted]
-                        logits, _, last_h, _ = self(accepted_slice, kv_caches=caches, offset=cur_offset, half_depth=half_depth, return_hidden=True)
-                    else:
-                        logits = ver_logits[:, -1:, :]
-                        last_h = ver_h[:, -1:, :]
-                    cur_offset += accepted
-                    continue
+                        if broke_on_eos:
+                            return ids
 
-            tok = self._sample_next_token(logits[:, -1, :], ids, temperature=temperature, top_k=top_k)
-            tid = tok.item()
-            ids = torch.cat([ids, tok], dim=1)
-            generated.append(tid)
-            if tid == self.cfg.eos_token_id:
-                break
-            if stop_sequences and any(len(generated) >= len(seq) and generated[-len(seq) :] == seq for seq in stop_sequences):
-                break
+                        if accepted < draft_seq.size(1):
+                            ids = ids_before
+                            del generated[gen_len_before:]
+                            ids = torch.cat([ids, draft_seq[:, :accepted]], dim=1)
+                            for di in range(accepted):
+                                generated.append(draft_seq[0, di].item())
+                            caches = snap_caches
+                            accepted_slice = draft_seq[:, :accepted]
+                            logits, _, last_h, _ = self(accepted_slice, kv_caches=caches, offset=cur_offset, half_depth=half_depth, return_hidden=True)
+                        else:
+                            logits = ver_logits[:, -1:, :]
+                            last_h = ver_h[:, -1:, :]
+                        cur_offset += accepted
+                        continue
 
-            logits, _, last_h, _ = self(tok, kv_caches=caches, offset=cur_offset, half_depth=half_depth, return_hidden=True)
-            cur_offset += 1
-            if update_titans and cur_offset % 16 == 0 and ids.size(1) >= 16:
-                self.titans.test_time_update(last_h.repeat(1, 2, 1), last_h.repeat(1, 2, 1))
+                tok = self._sample_next_token(logits[:, -1, :], ids, temperature=temperature, top_k=top_k)
+                tid = tok.item()
+                ids = torch.cat([ids, tok], dim=1)
+                generated.append(tid)
+                if tid == self.cfg.eos_token_id:
+                    break
+                if stop_sequences and any(len(generated) >= len(seq) and generated[-len(seq):] == seq for seq in stop_sequences):
+                    break
 
-        self.train()
-        return ids
+                logits, _, last_h, _ = self(tok, kv_caches=caches, offset=cur_offset, half_depth=half_depth, return_hidden=True)
+                cur_offset += 1
+                if update_titans and cur_offset % 16 == 0 and ids.size(1) >= 16:
+                    self.titans.test_time_update(last_h.repeat(1, 2, 1), last_h.repeat(1, 2, 1))
+
+            return ids
+        finally:
+            self.train(was_training)

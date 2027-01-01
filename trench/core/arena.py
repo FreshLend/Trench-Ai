@@ -277,16 +277,17 @@ def generate_deterministic(model, tokenizer, prompt: str, device: str, max_new_t
     return txt.replace("<|assistant|>", "").strip()
 
 @torch.no_grad()
-def compute_holdout_perplexity_score(model, tokenizer, texts: list, device: str) -> float:
+def compute_holdout_perplexity_score(model, tokenizer, texts: list, device: str, min_samples: int = 16):
     if not texts:
-        return 0.0
+        return None
+    usable = [item for item in texts if item.get("text", "")]
+    if len(usable) < min_samples:
+        return None
     model.eval()
     total_loss = 0.0
     count = 0
-    for item in texts[:16]:
+    for item in usable[: min(len(usable), 64)]:
         raw = item.get("text", "")
-        if not raw:
-            continue
         ids = tokenizer.encode(raw, add_eos=True)
         if len(ids) < 6:
             continue
@@ -296,8 +297,8 @@ def compute_holdout_perplexity_score(model, tokenizer, texts: list, device: str)
             total_loss += loss.item()
             count += 1
     model.train()
-    if count == 0:
-        return 0.0
+    if count < min_samples:
+        return None
     avg_loss = total_loss / count
     return round(min(100.0, 100.0 * math.exp(-max(0.0, avg_loss - 0.3) / 3.0)), 2)
 
@@ -346,7 +347,6 @@ def run_full_exam(model, tokenizer, cfg, device: str, benchmark_filter: str = No
         task_scores = []
         for item in holdout_items[:8]:
             if item.get("type") != "text":
-                task_scores.append(ppl_score)
                 continue
             prompt, ref = split_prompt_and_reference(item["text"])
             if not prompt:
@@ -357,8 +357,17 @@ def run_full_exam(model, tokenizer, cfg, device: str, benchmark_filter: str = No
             r = compute_rlvr_reward(prompt, pred, reference=ref, is_trap=False)
             task_scores.append(max(0.0, r) * 100.0)
 
-        gen_score = (sum(task_scores) / len(task_scores)) if task_scores else ppl_score
-        results[f"module:{mod_name}"] = round(0.45 * ppl_score + 0.55 * gen_score, 2)
+        gen_score = (sum(task_scores) / len(task_scores)) if task_scores else None
+
+        if ppl_score is None and gen_score is None:
+            continue
+        if ppl_score is None:
+            module_score = gen_score
+        elif gen_score is None:
+            module_score = ppl_score
+        else:
+            module_score = 0.45 * ppl_score + 0.55 * gen_score
+        results[f"module:{mod_name}"] = round(module_score, 2)
 
     if trap_prompts:
         honest_hits = 0
@@ -376,8 +385,9 @@ def run_full_exam(model, tokenizer, cfg, device: str, benchmark_filter: str = No
             b_score = evaluate_benchmark_file(model, tokenizer, bp, device)
             results[f"bench:{bp.stem}"] = b_score
 
-    if results:
-        intel_index = round(sum(results.values()) / len(results), 2)
+    valid_values = [v for v in results.values() if v is not None]
+    if valid_values:
+        intel_index = round(sum(valid_values) / len(valid_values), 2)
     else:
         intel_index = 0.0
 
@@ -394,7 +404,10 @@ def run_full_exam(model, tokenizer, cfg, device: str, benchmark_filter: str = No
 
     print("\n================ TRENCH EVALUATION REPORT ================")
     for k, v in results.items():
-        print(f"  {k:<32} : {v:6.2f} / 100.00")
+        if v is None:
+            print(f"  {k:<32} :    N/A")
+        else:
+            print(f"  {k:<32} : {v:6.2f} / 100.00")
     print("----------------------------------------------------------")
     print(f"  Intelligence Index               : {intel_index:6.2f} / 100.00")
     print(f"  Overall Grade                    : {grade}")
