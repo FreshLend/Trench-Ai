@@ -210,7 +210,7 @@ class EngramMemory(nn.Module):
 
         if self.training:
             with torch.no_grad():
-                flat_h = torch.cat([h2.reshape(-1), h3.reshape(-1)]).cpu()
+                flat_h = torch.cat([h2.reshape(-1), h3.reshape(-1)]).to(self.lfu_counts.device)
                 self.lfu_counts.index_add_(0, flat_h, torch.ones_like(flat_h, dtype=torch.int32))
                 if self.mode == "hybrid" and target_dev.type == "cuda":
                     self.hot_cache.weight.data.copy_(self.table.weight.data[: self.hot_size].to(target_dev))

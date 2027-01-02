@@ -12,6 +12,11 @@ from trench.core.data import DynamicModuleDataset, BatchLoader, TeacherLogitsStr
 def generate_base_id() -> str:
     return uuid.uuid4().hex[:16]
 
+def _amp_context(device: str):
+    is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    amp_dtype = torch.bfloat16 if (is_cuda and torch.cuda.is_bf16_supported()) else torch.float16
+    return torch.amp.autocast("cuda", enabled=is_cuda, dtype=amp_dtype)
+
 @torch.no_grad()
 def evaluate_val_loss(model: LeviathanOmniMoE, val_loader: BatchLoader, device: str, batches: int = 4, loop_limit: int = None) -> float:
     model.eval()
@@ -20,7 +25,8 @@ def evaluate_val_loss(model: LeviathanOmniMoE, val_loader: BatchLoader, device: 
     for _ in range(batches):
         try:
             vx, vy = val_loader.next_batch(device)
-            _, loss = model(vx, targets=vy, loop_limit=loop_limit)
+            with _amp_context(device):
+                _, loss = model(vx, targets=vy, loop_limit=loop_limit)
             if loss is not None and not math.isnan(loss.item()):
                 total += loss.item()
                 count += 1
@@ -88,7 +94,8 @@ def train_loop_with_rollback(
                 recent_batches.pop(0)
 
             optimizer.zero_grad()
-            _, loss = model(bx, targets=by, loop_limit=cur_loop_limit)
+            with _amp_context(device):
+                _, loss = model(bx, targets=by, loop_limit=cur_loop_limit)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -131,11 +138,12 @@ def train_loop_with_rollback(
                         half_b = max(1, rx_d.size(0) // 2)
                         for s_idx in range(0, rx_d.size(0), half_b):
                             optimizer.zero_grad()
-                            _, r_loss = model(
-                                rx_d[s_idx : s_idx + half_b],
-                                targets=ry_d[s_idx : s_idx + half_b],
-                                loop_limit=cur_loop_limit,
-                            )
+                            with _amp_context(device):
+                                _, r_loss = model(
+                                    rx_d[s_idx : s_idx + half_b],
+                                    targets=ry_d[s_idx : s_idx + half_b],
+                                    loop_limit=cur_loop_limit,
+                                )
                             r_loss.backward()
                             torch.nn.utils.clip_grad_norm_(model.parameters(), 0.25)
                             optimizer.step()
