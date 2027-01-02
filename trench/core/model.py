@@ -263,12 +263,14 @@ class ElasticTitansMemory(nn.Module):
         self.mom_w1.zero_()
         self.mom_w2.zero_()
 
-def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, offset: int = 0) -> torch.Tensor:
+def apply_rope(x: torch.Tensor, inv_freq: torch.Tensor, offset: int = 0) -> torch.Tensor:
     d = x.size(-1)
     x1, x2 = x[..., : d // 2], x[..., d // 2 :]
     t = x.size(2)
-    c = cos[offset : offset + t].unsqueeze(0).unsqueeze(0)
-    s = sin[offset : offset + t].unsqueeze(0).unsqueeze(0)
+    pos = torch.arange(offset, offset + t, device=x.device, dtype=inv_freq.dtype)
+    freqs = torch.outer(pos, inv_freq.to(x.device))
+    c = freqs.cos().to(x.dtype).unsqueeze(0).unsqueeze(0)
+    s = freqs.sin().to(x.dtype).unsqueeze(0).unsqueeze(0)
     return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
 
 class GatedDeltaNet2(nn.Module):
@@ -377,7 +379,7 @@ class GatedDeltaNet2(nn.Module):
             out = out[:, :, :T, :]
         return out, state
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict = None, offset: int = 0):
+    def forward(self, x: torch.Tensor, inv_freq: torch.Tensor, cache: dict = None, offset: int = 0):
         B, T, D = x.shape
         xc = self._apply_causal_conv(x, cache=cache)
         q, k, v = self.qkv(xc).view(B, T, 3, self.n_heads, self.head_dim).unbind(dim=2)
@@ -460,14 +462,14 @@ class SlidingWindowGQA(nn.Module):
             return q
         return q.to(dtype) * sc.to(dtype)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict = None, offset: int = 0):
+    def forward(self, x: torch.Tensor, inv_freq: torch.Tensor, cache: dict = None, offset: int = 0):
         B, T, D = x.shape
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        q = apply_rope(q, cos, sin, offset=offset)
-        k = apply_rope(k, cos, sin, offset=offset)
+        q = apply_rope(q, inv_freq, offset=offset)
+        k = apply_rope(k, inv_freq, offset=offset)
 
         if cache is not None:
             if "k" in cache:
@@ -586,8 +588,8 @@ class LeviathanBlock(nn.Module):
         self.n2 = RMSNorm(cfg.dim)
         self.moe = FineGrainedMoE(cfg)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: dict = None, offset: int = 0) -> torch.Tensor:
-        x = x + self.mixer(self.n1(x), cos, sin, cache=cache, offset=offset)
+    def forward(self, x: torch.Tensor, inv_freq: torch.Tensor, cache: dict = None, offset: int = 0) -> torch.Tensor:
+        x = x + self.mixer(self.n1(x), inv_freq, cache=cache, offset=offset)
         return x + self.moe(self.n2(x))
 
 class LeviathanOmniMoE(nn.Module):
@@ -609,10 +611,7 @@ class LeviathanOmniMoE(nn.Module):
 
         hd = cfg.dim // cfg.n_heads
         inv = 1.0 / (cfg.rope_theta ** (torch.arange(0, hd, 2).float() / hd))
-        max_pos = max(cfg.max_seq_len * 2, 16384)
-        freqs = torch.outer(torch.arange(max_pos).float(), inv)
-        self.register_buffer("freqs_cos", freqs.cos(), persistent=False)
-        self.register_buffer("freqs_sin", freqs.sin(), persistent=False)
+        self.register_buffer("inv_freq", inv, persistent=False)
 
         self.apply(self._init_w)
         sc = 0.02 / math.sqrt(max(1, 2 * cfg.n_layers * cfg.max_loop_count))
@@ -666,7 +665,7 @@ class LeviathanOmniMoE(nn.Module):
             h = x
             for bi, blk in enumerate(active_layers):
                 c_slot = kv_caches[bi] if kv_caches is not None else None
-                h = blk(h, self.freqs_cos, self.freqs_sin, cache=c_slot, offset=offset)
+                h = blk(h, self.inv_freq, cache=c_slot, offset=offset)
                 if l == 0 and bi == mid_idx:
                     mid_hidden = h
             h = self.loop_norms[l](h)

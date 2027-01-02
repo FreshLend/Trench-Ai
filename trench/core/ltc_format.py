@@ -7,6 +7,7 @@ import struct
 import threading
 import subprocess
 import tempfile
+import warnings
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np
@@ -116,16 +117,16 @@ def dequantize_from_mmap(mm_buf, meta: dict, group_size: int = 64) -> torch.Tens
     s_off = meta["scale_offset"]
     s_len = meta["scale_bytes"]
 
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        if qtype == "BF16":
+            t = torch.frombuffer(mm_buf, dtype=torch.bfloat16, count=numel, offset=d_off)
+            return t.float().view(*shape)
+        if qtype == "FP16":
+            t = torch.frombuffer(mm_buf, dtype=torch.float16, count=numel, offset=d_off)
+            return t.float().view(*shape)
+
     data_view = np.frombuffer(mm_buf, dtype=np.uint8, count=d_len, offset=d_off)
-
-    if qtype == "BF16":
-        u16 = np.frombuffer(data_view.tobytes(), dtype=np.uint16).copy()
-        t = torch.from_numpy(u16).view(torch.bfloat16).float()
-        return t.view(*shape)
-
-    if qtype == "FP16":
-        f16 = np.frombuffer(data_view.tobytes(), dtype=np.float16).copy()
-        return torch.from_numpy(f16).float().view(*shape)
 
     sc_f16 = np.frombuffer(mm_buf, dtype=np.float16, count=s_len // 2, offset=s_off).astype(np.float32)
 
@@ -203,6 +204,8 @@ def export_to_ltc(model_path: Path, tokenizer, quant: str = "UD-Q4", out_path: P
         "base_id": ckpt.get("base_id", "unknown"),
         "tokenizer_json": tok_json_str,
         "tensors": manifest_tensors,
+        "tensor_count": len(manifest_tensors),
+        "total_params": sum(m["numel"] for m in manifest_tensors),
     }
     manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
     header_size = len(LTC_MAGIC) + 8 + len(manifest_bytes)
@@ -301,7 +304,6 @@ class TrenchModelRuntime:
         full_generated = []
         for _ in range(max_tool_hops + 1):
             p_ids = torch.tensor([self.tokenizer.encode(context_str)], dtype=torch.long, device=self.device)
-            p_ids = p_ids[:, -self.model.cfg.max_seq_len :]
             p_len = p_ids.size(1)
 
             out_ids = self.model.generate(
@@ -359,6 +361,13 @@ def load_model_or_ltc_runtime(model_path: Path, tokenizer, device: str = None, h
             raise ValueError(f"Invalid LTC magic header in {path}")
         manifest_len = struct.unpack("<Q", mm[8:16])[0]
         manifest = json.loads(mm[16 : 16 + manifest_len].decode("utf-8"))
+        for t_meta in manifest.get("tensors", []):
+            end_d = t_meta["data_offset"] + t_meta["data_bytes"]
+            end_s = (t_meta["scale_offset"] + t_meta["scale_bytes"]) if t_meta.get("scale_bytes", 0) > 0 else end_d
+            if max(end_d, end_s) > mm.size():
+                mm.close()
+                f.close()
+                raise ValueError(f"Truncated or corrupted .ltc file: {path}")
         cfg = Config.from_dict(manifest["config"])
         model = LeviathanOmniMoE(cfg)
         state = {}
