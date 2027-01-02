@@ -61,7 +61,7 @@ def normalize_record(row: dict):
     if "text" in row and isinstance(row["text"], str):
         t = row["text"].strip()
         if len(t) >= 32:
-            return {"text": t[:2000]}
+            return {"text": t[:8192]}
     return None
 
 def get_or_download_raw(module_name: str, entry: dict) -> Path:
@@ -87,15 +87,18 @@ def get_or_download_raw(module_name: str, entry: dict) -> Path:
     raw_file.write_bytes(data)
     return raw_file
 
-def process_entry(module_name: str, entry: dict, out_dir: Path, dry_run: bool = False):
+def process_entry(module_name: str, entry: dict, out_dir: Path, dry_run: bool = False, full: bool = False):
     name = entry["name"]
     out_file = out_dir / f"{name}.jsonl"
-    max_records = int(entry.get("max_records", 5000))
-    max_bytes = int(float(entry.get("max_mb", 16)) * 1024 * 1024)
+    raw_rec = 0 if full else int(entry.get("max_records", 5000))
+    raw_mb = 0.0 if full else float(entry.get("max_mb", 16))
+    max_records = raw_rec if raw_rec > 0 else 10**12
+    max_bytes = int(raw_mb * 1024 * 1024) if raw_mb > 0 else 10**15
     fmt = entry.get("format", "jsonl")
 
     if dry_run:
-        print(f"[Dry-Run] Module '{module_name}' -> {out_file.name} (limit: {max_records} records, {entry.get('max_mb', 16)} MB)")
+        lim_txt = "unlimited (full)" if (raw_rec == 0 and raw_mb == 0) else f"{max_records} records, {raw_mb} MB"
+        print(f"[Dry-Run] Module '{module_name}' -> {out_file.name} (limit: {lim_txt})")
         return
 
     if out_file.exists():
@@ -159,6 +162,7 @@ def main():
     p.add_argument("--datasets", type=str, default=str(ROOT / "datasets.json"))
     p.add_argument("--module", type=str, default="all")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--full", action="store_true", help="Download and extract full datasets without record/size limits")
     args = p.parse_args()
 
     cfg_path = Path(args.datasets)

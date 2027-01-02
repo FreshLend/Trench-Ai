@@ -629,6 +629,22 @@ class LeviathanOmniMoE(nn.Module):
         if isinstance(m, (nn.Linear, nn.Embedding)):
             nn.init.normal_(m.weight, 0.0, 0.02)
 
+    def count_parameters_exact(self) -> dict:
+        unique_total = sum(p.numel() for p in self.parameters())
+        expert_total = 0
+        expert_active = 0
+        for blk in self.blocks:
+            one_exp = sum(p.numel() for p in blk.moe.experts[0].parameters())
+            n_exp = len(blk.moe.experts)
+            k_act = min(blk.moe.top_k, n_exp)
+            expert_total += one_exp * n_exp
+            expert_active += one_exp * k_act
+        active_per_token = unique_total - expert_total + expert_active
+        return {
+            "total": int(unique_total),
+            "active": int(active_per_token),
+        }
+
     def forward(self, input_ids: torch.Tensor, targets: torch.Tensor = None, kv_caches: list = None, offset: int = 0, half_depth: bool = False, return_hidden: bool = False, loop_limit: int = None):
         B, T = input_ids.shape
         x = self.tok_emb(input_ids)

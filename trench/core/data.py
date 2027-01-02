@@ -1,13 +1,18 @@
+import os
 import gzip
 import json
 import random
 import hashlib
-from array import array as _array
-from pathlib import Path
 import numpy as np
 import torch
+from array import array as _array
+from pathlib import Path
 
-RAM_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
+try:
+    _sys_ram_gb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024 ** 3)
+except Exception:
+    _sys_ram_gb = 8.0
+RAM_CACHE_LIMIT_BYTES = (2 * 1024 * 1024 * 1024) if _sys_ram_gb >= 24.0 else (64 * 1024 * 1024)
 
 def is_holdout_sample(key: str, holdout_ratio: float = 0.05) -> bool:
     digest = hashlib.blake2b(key.encode("utf-8", errors="ignore"), digest_size=8).digest()

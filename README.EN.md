@@ -116,14 +116,14 @@ python scripts/train.py --profile auto
 
 ## Hardware Profiles
 
-| Profile | Parameters | Dimension (`dim`) | Layers | MoR Loops | MoE Experts | Context | Target Hardware |
+| Profile | Total Parameters | Active / Token | Dimension (`dim`) | Layers | MoE Experts | Context | Target Hardware |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `potato` | ~25M | 256 | 4 | 2 | 4 (top-1) | 256 | Low-end CPUs, fast pipeline smoke tests |
-| `very_low` | ~110M | 448 | 8 | 2 | 8 (top-2) | 384 | Multi-core CPUs without dedicated GPU |
-| `low` | ~230M | 576 | 10 | 3 | 8 (top-2) | 768 | Entry-level GPUs (4-6 GB VRAM) |
-| `medium` | ~430M | 768 | 12 | 3 | 12 (top-2) | 1536 | Mid-range GPUs (8-12 GB VRAM) |
-| `high` | ~750M | 1024 | 16 | 3 | 16 (top-2) | 2048 | High-performance GPUs (16-24 GB VRAM) |
-| `ultra` | ~1.05B | 1280 | 20 | 4 | 16 (top-4) | 4096 | Server accelerators (40+ GB VRAM) |
+| `potato` | `25,293,798` (~25.3M) | `22,639,590` (~22.6M) | 192 | 4 | 4 (top-1) | 256 | Low-end CPUs, fast pipeline smoke tests |
+| `very_low` | `101,908,796` (~101.9M) | `80,675,132` (~80.7M) | 384 | 6 | 6 (top-2) | 384 | Multi-core CPUs without dedicated GPU |
+| `low` | `218,550,162` (~218.6M) | `143,052,690` (~143.1M) | 512 | 8 | 8 (top-2) | 512 | Entry-level GPUs (4-6 GB VRAM) |
+| `medium` | `385,042,802` (~385.0M) | `237,586,802` (~237.6M) | 640 | 10 | 8 (top-2) | 1024 | Mid-range GPUs (8-12 GB VRAM) |
+| `high` | `856,338,950` (~856.3M) | `431,665,670` (~431.7M) | 768 | 12 | 12 (top-2) | 2048 | High-performance GPUs (16-24 GB VRAM) |
+| `ultra` | `1,266,118,992` (~1.27B) | `591,753,552` (~591.8M) | 896 | 14 | 12 (top-2) | 4096 | Top-tier GPUs and servers (24-32+ GB VRAM) |
 
 ## `.ltc` Quantization Formats
 

@@ -176,6 +176,7 @@ def parse_cli() -> argparse.Namespace:
         "rl-grpo",
         "promote-base",
         "eval",
+        "info",
         "export",
         "chat",
         "serve",
@@ -333,6 +334,13 @@ def main():
         rt = load_model_or_ltc_runtime(m_path, tokenizer, device=device, half_depth=half_depth)
         run_full_exam(rt.model, tokenizer, cfg, device=device, benchmark_filter=args.benchmark)
         rt.close()
+
+    elif args.mode == "info":
+        from trench.core.model import LeviathanOmniMoE
+        m = LeviathanOmniMoE(cfg)
+        p_stats = m.count_parameters_exact()
+        print(f"[Info] Profile: {cfg.profile} | dim={cfg.dim}, layers={cfg.n_layers}, experts={cfg.num_experts} (top-{cfg.top_k}), ctx={cfg.max_seq_len}")
+        print(f"[Info] Exact Parameters: {p_stats['total']:,} total | {p_stats['active']:,} active per token")
 
     elif args.mode == "export":
         tokenizer.ensure_loaded()

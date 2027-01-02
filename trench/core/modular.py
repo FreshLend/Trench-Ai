@@ -59,9 +59,11 @@ def train_loop_with_rollback(
 
     init_loop_limit = 1 if (use_progressive and steps > 1) else None
     best_val = evaluate_val_loss(model, val_loader, device, batches=6, loop_limit=init_loop_limit)
+    ema_val = best_val
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     base_lrs = [g["lr"] for g in optimizer.param_groups]
     lr_reduced = False
+    last_rollback_step = -100
     recent_batches = []
     cur_step = 0
     cur_loop_limit = init_loop_limit
@@ -80,6 +82,7 @@ def train_loop_with_rollback(
                     if not loop_switched:
                         loop_switched = True
                         best_val = evaluate_val_loss(model, val_loader, device, batches=6, loop_limit=None)
+                        ema_val = best_val
                         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                         step_times.clear()
                         print(
@@ -117,7 +120,9 @@ def train_loop_with_rollback(
 
             if step % eval_interval == 0:
                 cur_val = evaluate_val_loss(model, val_loader, device, batches=6, loop_limit=cur_loop_limit)
-                if cur_val <= best_val + 1.0 or step <= 150:
+                ema_val = 0.7 * ema_val + 0.3 * cur_val
+                can_rollback = (step > 150) and ((step - last_rollback_step) >= 100)
+                if not can_rollback or ema_val <= best_val + 1.6:
                     if cur_val < best_val:
                         best_val = cur_val
                         best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -128,8 +133,10 @@ def train_loop_with_rollback(
                     if on_save is not None:
                         on_save(step, best_val)
                 else:
-                    print(f"[{tag}] Adaptive Rollback triggered at step {step} (Val {cur_val:.4f} > {best_val:.4f} + 1.0)", flush=True)
+                    last_rollback_step = step
+                    print(f"[{tag}] Adaptive Rollback triggered at step {step} (EMA Val {ema_val:.4f} > {best_val:.4f} + 1.6)", flush=True)
                     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+                    ema_val = best_val
                     for g, blr in zip(optimizer.param_groups, base_lrs):
                         g["lr"] = blr * 0.5
                     lr_reduced = True
@@ -148,6 +155,8 @@ def train_loop_with_rollback(
                             torch.nn.utils.clip_grad_norm_(model.parameters(), 0.25)
                             optimizer.step()
                     recent_batches.clear()
+                    if str(device).startswith("cuda"):
+                        torch.cuda.empty_cache()
     except KeyboardInterrupt:
         print(f"\n[{tag}] Interrupted at step {cur_step}, saving checkpoint...", flush=True)
 
@@ -163,6 +172,8 @@ def train_base_model(cfg: Config, tokenizer, data_dir: Path = None, steps: int =
     val_loader = BatchLoader([ds], cfg.max_seq_len, cfg.batch_size, split="holdout")
 
     model = LeviathanOmniMoE(cfg).to(device)
+    p_stats = model.count_parameters_exact()
+    print(f"[Base] Model '{cfg.profile}': {p_stats['total']:,} total params | {p_stats['active']:,} active params/token")
     optimizer = MuonAdamW(model.parameters(), lr=cfg.lr, weight_decay=0.1)
     base_id = generate_base_id()
     start_step = 0
